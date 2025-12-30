@@ -50,6 +50,31 @@ function getCommentFilePath(): string {
     }
 }
 
+function isWorkspaceStorageMode(): boolean {
+    const config = vscode.workspace.getConfiguration('localComments');
+    return config.get<string>('saveLocation', 'home') === 'workspace';
+}
+
+function shouldApplyWorkspaceFilter(): boolean {
+    const config = vscode.workspace.getConfiguration('localComments');
+    const filterEnabled = config.get<boolean>('filterByWorkspace', false);
+    if (!filterEnabled) {
+        return false;
+    }
+    // Skip filtering when using per-workspace storage
+    return !isWorkspaceStorageMode();
+}
+
+function isFileInWorkspace(filePath: string): boolean {
+    const workspaceFolders = vscode.workspace.workspaceFolders;
+    if (!workspaceFolders) {
+        return false;
+    }
+    return workspaceFolders.some(folder =>
+        filePath.startsWith(folder.uri.fsPath)
+    );
+}
+
 function loadComments() {
     const commentFilePath = getCommentFilePath();
     if (fs.existsSync(commentFilePath)) {
@@ -480,6 +505,10 @@ function createSidebarHTML(): string {
     
     // Collect all comments from all files
     for (const [fileName, comments] of Object.entries(commentData)) {
+        // Apply workspace filter if enabled
+        if (shouldApplyWorkspaceFilter() && !isFileInWorkspace(fileName)) {
+            continue;
+        }
         for (const comment of comments) {
             allComments.push({ fileName, comment });
         }
@@ -547,7 +576,15 @@ function createSidebarHTML(): string {
         
         return `<div class="comment-item comment-${index}" data-comment-id="${comment.id}" data-file="${fileName}" onclick="navigateToComment('${fileName}', ${comment.range.startLine}, ${comment.range.startCharacter})"><div class="comment-header"><span class="file-name">${escapedPath}:${lineNumber}</span><span class="timestamp">${timestamp}</span></div><div class="comment-text">${escapedText}</div><div class="code-snippet">${escapedSnippet}</div><div class="comment-actions"><button onclick="editComment(event, '${comment.id}', '${fileName}')">Edit</button><button onclick="deleteComment(event, '${comment.id}', '${fileName}')">Delete</button></div></div>`;
     }).join('\n');
-    
+
+    // Workspace filter toggle state
+    const config = vscode.workspace.getConfiguration('localComments');
+    const filterEnabled = config.get<boolean>('filterByWorkspace', false);
+    const isDisabled = isWorkspaceStorageMode();
+    const toggleTooltip = isDisabled
+        ? 'Filtering not needed - comments are already workspace-specific'
+        : 'Show only comments from current workspace';
+
     return `
         <!DOCTYPE html>
         <html>
@@ -595,7 +632,41 @@ function createSidebarHTML(): string {
                     font-weight: bold;
                     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
                 }
-                
+
+                .filter-toggle {
+                    display: flex;
+                    align-items: center;
+                    margin-bottom: 12px;
+                    padding: 8px 10px;
+                    background-color: var(--vscode-textCodeBlock-background);
+                    border: 1px solid var(--vscode-panel-border);
+                    border-radius: 4px;
+                }
+
+                .filter-toggle label {
+                    display: flex;
+                    align-items: center;
+                    cursor: pointer;
+                    gap: 8px;
+                    font-size: 0.9em;
+                }
+
+                .filter-toggle input[type="checkbox"] {
+                    cursor: pointer;
+                }
+
+                .filter-toggle input[type="checkbox"]:disabled {
+                    cursor: not-allowed;
+                }
+
+                .filter-toggle .toggle-label {
+                    color: var(--vscode-foreground);
+                }
+
+                .filter-toggle .toggle-label.disabled {
+                    color: var(--vscode-disabledForeground);
+                }
+
                 .comment-item {
                     border: 2px solid var(--vscode-panel-border);
                     border-radius: 8px;
@@ -744,6 +815,12 @@ function createSidebarHTML(): string {
             <div class="keybinding-info">
                 To add a comment, press <span class="keybinding">${process.platform === 'darwin' ? '⌥+C' : 'Alt+C'}</span>
             </div>
+            <div class="filter-toggle">
+                <label title="${toggleTooltip}">
+                    <input type="checkbox" id="workspaceFilter" ${filterEnabled ? 'checked' : ''} ${isDisabled ? 'disabled' : ''}>
+                    <span class="toggle-label ${isDisabled ? 'disabled' : ''}">Current workspace only</span>
+                </label>
+            </div>
             <div class="search-container">
                 <input type="text" id="searchInput" placeholder="Search comments..." class="search-input">
                 <button id="clearSearch" class="clear-button" title="Clear search">×</button>
@@ -784,7 +861,18 @@ function createSidebarHTML(): string {
                         fileName: fileName
                     });
                 }
-                
+
+                // Workspace filter toggle
+                const workspaceFilterCheckbox = document.getElementById('workspaceFilter');
+                if (workspaceFilterCheckbox && !workspaceFilterCheckbox.disabled) {
+                    workspaceFilterCheckbox.addEventListener('change', (e) => {
+                        vscode.postMessage({
+                            command: 'toggleFilter',
+                            enabled: e.target.checked
+                        });
+                    });
+                }
+
                 // Search functionality
                 function highlightText(text, searchTerm) {
                     if (!searchTerm) return text;
@@ -1019,17 +1107,20 @@ updateDecorations();
 function onConfigurationChanged() {
     // Reload comments from potentially new location
     loadComments();
-    
+
     // Update decoration type with new highlight color
     decorationType.dispose();
     decorationType = createDecorationType();
     updateDecorations();
-    
+
     // Update status bar button
     if (statusBarBtn) {
         statusBarBtn.dispose();
     }
     statusBarBtn = createStatusBarButton();
+
+    // Refresh sidebar to reflect any filter changes
+    refreshSidebar();
 }
 
 class CommentsWebviewViewProvider implements vscode.WebviewViewProvider {
@@ -1062,6 +1153,11 @@ class CommentsWebviewViewProvider implements vscode.WebviewViewProvider {
                     break;
                 case 'delete':
                     await deleteCommentById(message.commentId, message.fileName);
+                    break;
+                case 'toggleFilter':
+                    const config = vscode.workspace.getConfiguration('localComments');
+                    await config.update('filterByWorkspace', message.enabled, vscode.ConfigurationTarget.Global);
+                    // Sidebar will refresh via onDidChangeConfiguration listener
                     break;
             }
         });

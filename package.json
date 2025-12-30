@@ -123,6 +123,11 @@
           "type": "boolean",
           "default": true,
           "description": "Show a confirmation dialog before deleting comments. Set to false for immediate deletion."
+        },
+        "localComments.filterByWorkspace": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show only comments from the current workspace"
         }
       }
     },
